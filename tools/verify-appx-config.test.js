@@ -53,12 +53,14 @@ test('appx config keeps the published Store identity', async () => {
   assert.equal(appx.applicationId, 'SuperProductivity');
 });
 
-test('appx config builds only the appx target', async () => {
+test('appx config builds only the appx target for x64 and arm64', async () => {
   const { win } = await loadAppxConfig();
+  const targets = [win.target].flat();
   assert.deepEqual(
-    [win.target].flat().map((t) => t.target),
+    targets.map((t) => t.target),
     ['appx'],
   );
+  assert.deepEqual([...targets[0].arch].sort(), ['arm64', 'x64']);
 });
 
 test('Store workflow builds from the in-repo appx config', () => {

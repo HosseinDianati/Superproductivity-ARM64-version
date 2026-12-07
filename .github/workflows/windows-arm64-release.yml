@@ -1,0 +1,159 @@
+name: Windows ARM64 Build & Release
+
+on:
+  push:
+    tags:
+      - 'v*-arm64*'
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish built ARM64 binaries to a GitHub Release draft'
+        type: boolean
+        required: false
+        default: false
+      release_tag:
+        description: 'Git tag for the GitHub Release (required when publish_release is true on manual dispatch, e.g. v20.3.2-arm64)'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  windows-arm64:
+    name: Windows ARM64 Build & Verify
+    runs-on: windows-11-arm
+    timeout-minutes: 45
+    env:
+      UNSPLASH_KEY: ${{ secrets.UNSPLASH_KEY }}
+      UNSPLASH_CLIENT_ID: ${{ secrets.UNSPLASH_CLIENT_ID }}
+
+    steps:
+      - name: Check out Git repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        with:
+          persist-credentials: false
+
+      - name: Setup Electron build environment
+        uses: ./.github/actions/setup-electron-build
+
+      - name: Install npm packages
+        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
+        with:
+          timeout_minutes: 10
+          max_attempts: 3
+          retry_wait_seconds: 15
+          shell: bash
+          command: npm ci
+
+      - name: Generate environment constants
+        run: npm run env
+
+      - name: Lint and config checks
+        run: npm run lint
+
+      - name: Build Frontend & Electron
+        run: npm run build
+
+      - name: Package standalone Windows ARM64 executables
+        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
+        with:
+          timeout_minutes: 15
+          max_attempts: 3
+          retry_wait_seconds: 15
+          shell: bash
+          command: npm run dist:win:arm64:only
+
+      - name: Verify app.asar require targets
+        run: npm run electron:verify-asar:win-arm64
+
+      - name: Verify native ARM64 PE header and single-arch NSIS payloads
+        run: node tools/verify-windows-arm64-binary.js .tmp/app-builds --check-exes --require-7z
+
+      - name: Smoke test native Windows ARM64 startup
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path '.tmp/app-builds/win-arm64-unpacked/Super Productivity.exe'
+          $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+          $listener.Start()
+          $port = $listener.LocalEndpoint.Port
+          $listener.Stop()
+
+          $userData = Join-Path ([System.IO.Path]::GetTempPath()) "sp-arm64-smoke-$PID"
+          New-Item -ItemType Directory -Force -Path $userData | Out-Null
+
+          $proc = Start-Process -FilePath $exe -ArgumentList @(
+            "--remote-debugging-port=$port",
+            "--user-data-dir=$userData",
+            "--no-sandbox",
+            "--disable-gpu"
+          ) -PassThru
+
+          try {
+            $deadline = (Get-Date).AddSeconds(45)
+            $ready = $false
+            while ((Get-Date) -lt $deadline) {
+              if ($proc.HasExited) {
+                throw "Packaged ARM64 Electron exited prematurely with code $($proc.ExitCode)"
+              }
+              try {
+                $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$port/json/version" -UseBasicParsing -TimeoutSec 2
+                if ($resp.StatusCode -eq 200) {
+                  Write-Host "CDP ready: $($resp.Content)"
+                  $ready = $true
+                  break
+                }
+              } catch {
+                Start-Sleep -Milliseconds 300
+              }
+            }
+            if (-not $ready) {
+              throw "Timed out waiting for packaged ARM64 Electron CDP on port $port"
+            }
+          } finally {
+            if ($proc -and -not $proc.HasExited) {
+              & taskkill /PID $proc.Id /T /F | Out-Null
+            }
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $userData
+          }
+
+      - name: Upload Windows ARM64 artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-arm64-builds
+          path: |
+            .tmp/app-builds/Super-Productivity-Setup-arm64.exe
+            .tmp/app-builds/superProductivity-arm64.exe
+            .tmp/app-builds/Super-Productivity-Setup-arm64.exe.blockmap
+            .tmp/app-builds/latest.yml
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Validate release tag when publishing manually
+        if: ${{ !startsWith(github.ref, 'refs/tags/') && inputs.publish_release }}
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace('${{ inputs.release_tag }}')) {
+            Write-Error 'release_tag input is required when publish_release is true on workflow_dispatch'
+            exit 1
+          }
+
+      - name: Publish Windows ARM64 binaries to GitHub Release
+        if: ${{ startsWith(github.ref, 'refs/tags/') || inputs.publish_release }}
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          files: |
+            .tmp/app-builds/Super-Productivity-Setup-arm64.exe
+            .tmp/app-builds/superProductivity-arm64.exe
+            .tmp/app-builds/Super-Productivity-Setup-arm64.exe.blockmap
+            .tmp/app-builds/latest.yml
+          fail_on_unmatched_files: true
+          draft: true
+          prerelease: ${{ contains(inputs.release_tag || github.ref_name, 'RC') || contains(inputs.release_tag || github.ref_name, 'beta') || contains(inputs.release_tag || github.ref_name, 'alpha') }}

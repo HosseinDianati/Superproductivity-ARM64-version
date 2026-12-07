@@ -77,6 +77,20 @@ jobs:
           github_token: ${{ secrets.github_token }}
           args: --config build/electron-builder.appx.yaml --publish never
 
+      - name: Verify Store AppX architecture packages
+        shell: pwsh
+        run: |
+          $expected = @('superProductivity-x64.appx', 'superProductivity-arm64.appx')
+          foreach ($file in $expected) {
+            $path = Join-Path '.tmp/app-builds' $file
+            if (-not (Test-Path $path)) {
+              Write-Error "Expected Store package not found: $path"
+              exit 1
+            }
+            $mb = [math]::Round((Get-Item $path).Length / 1MB, 1)
+            Write-Host "  ${file}: $mb MiB"
+          }
+
       - name: 'Upload Artifact'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
